@@ -1,0 +1,100 @@
+#!/usr/bin/env bash
+# g14-gpu-switch.sh — comutare automată GPU în funcție de sursa de alimentare
+# Apelat de udev la conectare/deconectare AC
+# Argument: "ac" | "battery"
+set -euo pipefail
+
+MODE="${1:-}"
+LOG="/var/log/g14-gpu-switch.log"
+OLLAMA_OVERRIDE="/etc/systemd/system/ollama.service.d/override.conf"
+TIMESTAMP="$(date '+%Y-%m-%d %H:%M:%S')"
+
+log() { echo "[$TIMESTAMP] $*" | tee -a "$LOG"; }
+
+if [[ -z "$MODE" ]]; then
+  log "ERROR: argument lipsă (ac|battery)"
+  exit 1
+fi
+
+# ── Detectează GPU mode curent ─────────────────────────────────────
+CURRENT_MODE="$(supergfxctl -g 2>/dev/null || echo 'unknown')"
+log "Trigger: $MODE | GPU curent: $CURRENT_MODE"
+
+if [[ "$MODE" == "ac" ]]; then
+  TARGET_GPU="{{ gpu_ac_mode }}"
+  OLLAMA_GPU_VARS='Environment="CUDA_VISIBLE_DEVICES=0"
+Environment="OLLAMA_NUM_GPU=999"
+Environment="OLLAMA_FLASH_ATTENTION=1"
+Environment="OLLAMA_VULKAN=0"
+Environment="HSA_OVERRIDE_GFX_VERSION="'
+  PPD_PROFILE="balanced"
+  ASUSCTL_PROFILE="Balanced"
+  log "AC conectat → GPU: $TARGET_GPU, Ollama: CUDA (RTX 4070)"
+
+elif [[ "$MODE" == "battery" ]]; then
+  TARGET_GPU="{{ gpu_battery_mode }}"
+  # Pe baterie: Vulkan compute pe 780M (RDNA3 gfx1103), CUDA dezactivat
+  OLLAMA_GPU_VARS='Environment="CUDA_VISIBLE_DEVICES="
+Environment="OLLAMA_NUM_GPU=999"
+Environment="OLLAMA_FLASH_ATTENTION=1"
+Environment="OLLAMA_VULKAN=1"
+Environment="HSA_OVERRIDE_GFX_VERSION={{ rocm_hsa_override_value }}"
+Environment="HIP_VISIBLE_DEVICES=0"
+Environment="ROCR_VISIBLE_DEVICES=0"'
+  PPD_PROFILE="power-saver"
+  ASUSCTL_PROFILE="Quiet"
+  log "Baterie → GPU: $TARGET_GPU, Ollama: Vulkan (780M)"
+else
+  log "ERROR: argument necunoscut: $MODE"
+  exit 1
+fi
+
+# ── Schimbă GPU mode dacă e necesar ───────────────────────────────
+if [[ "$CURRENT_MODE" != "$TARGET_GPU" ]]; then
+  log "Schimb GPU mode: $CURRENT_MODE → $TARGET_GPU"
+  supergfxctl -m "$TARGET_GPU" 2>&1 | tee -a "$LOG" || {
+    log "WARN: supergfxctl a returnat eroare (posibil necesită logout)"
+  }
+  # Notifică utilizatorul activ (dacă există sesiune grafică)
+  ACTIVE_USER="$(loginctl list-sessions --no-legend 2>/dev/null \
+    | awk '{print $3}' | head -1 || true)"
+  if [[ -n "$ACTIVE_USER" ]]; then
+    DBUS_ADDR="$(cat /run/user/$(id -u "$ACTIVE_USER")/bus 2>/dev/null \
+      || echo "unix:path=/run/user/$(id -u "$ACTIVE_USER")/bus")"
+    sudo -u "$ACTIVE_USER" \
+      DBUS_SESSION_BUS_ADDRESS="$DBUS_ADDR" \
+      notify-send \
+        --urgency=normal \
+        --icon=video-display \
+        "GPU Switch → $TARGET_GPU" \
+        "$([ "$MODE" = 'ac' ] && echo 'AC conectat: RTX 4070 disponibil (PRIME)' || echo 'Baterie: 780M only, RTX 4070 oprit')" \
+      2>/dev/null || true
+  fi
+else
+  log "GPU deja în modul $TARGET_GPU, skip supergfxctl"
+fi
+
+# ── Actualizează Ollama service override ──────────────────────────
+if [[ -d "$(dirname "$OLLAMA_OVERRIDE")" ]]; then
+  cat > "$OLLAMA_OVERRIDE" << EOCONF
+[Service]
+Environment="OLLAMA_HOST=0.0.0.0:11434"
+Environment="OLLAMA_MAX_LOADED_MODELS=2"
+$OLLAMA_GPU_VARS
+EOCONF
+  log "Ollama override actualizat pentru $MODE"
+  systemctl daemon-reload
+  systemctl restart ollama 2>/dev/null || true
+fi
+
+# ── Power profile ──────────────────────────────────────────────────
+powerprofilesctl set "$PPD_PROFILE" 2>/dev/null \
+  && log "PPD: $PPD_PROFILE" \
+  || log "WARN: powerprofilesctl set $PPD_PROFILE a eșuat"
+
+asusctl profile -P "$ASUSCTL_PROFILE" 2>/dev/null \
+  && log "asusctl: $ASUSCTL_PROFILE" \
+  || log "WARN: asusctl profile -P $ASUSCTL_PROFILE a eșuat"
+
+log "GPU switch complet: $MODE"
+exit 0

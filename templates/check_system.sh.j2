@@ -1,0 +1,164 @@
+#!/bin/bash
+echo "=== RAPORT COMPLET G14 GA402XI (Fedora {{ fedora_ver }} KDE) ==="
+check_cmd() { command -v "$1" >/dev/null && echo "✅ $1" || echo "❌ $1"; }
+check_svc() { systemctl is-active --quiet "$1" && echo "✅ $1" || echo "❌ $1"; }
+check_svc_warn() { systemctl is-active --quiet "$1" && echo "⚠️  $1 ACTIVE (poate conflicta)" || echo "✅ $1 OFF"; }
+
+echo ""
+echo "─── Binaries ────────────────────────────────"
+for c in terraform helm docker asusctl vim git code rocminfo rocm-smi \
+         powerprofilesctl ollama nvidia-smi kubectl snapper vulkaninfo; do
+  check_cmd "$c"
+done
+
+echo ""
+echo "─── Power stack ─────────────────────────────"
+check_svc power-profiles-daemon
+check_svc_warn tuned
+check_svc_warn tuned-ppd
+echo "  Profil curent: $(powerprofilesctl get 2>/dev/null || echo 'N/A')"
+
+echo ""
+echo "─── Servicii ────────────────────────────────"
+for s in supergfxd asusd docker ollama irqbalance preload; do
+  check_svc "$s"
+done
+
+echo ""
+echo "─── NVIDIA ──────────────────────────────────"
+if command -v nvidia-smi &>/dev/null; then
+  nvidia-smi --query-gpu=name,driver_version,memory.total --format=csv,noheader 2>/dev/null \
+    && echo "✅ NVIDIA driver OK" || echo "❌ nvidia-smi failed"
+else
+  echo "❌ nvidia-smi not found"
+fi
+for s in nvidia-suspend nvidia-hibernate nvidia-resume nvidia-persistenced; do
+  check_svc "${s}.service"
+done
+grep -q "nvidia-drm.modeset=1" /proc/cmdline \
+  && echo "✅ nvidia-drm.modeset=1 activ" \
+  || echo "⚠️  nvidia-drm.modeset=1 LIPSĂ (necesită reboot după grubby)"
+grep -q "NVreg_PreserveVideoMemoryAllocations=1" /proc/cmdline \
+  && echo "✅ NVreg_PreserveVideoMemoryAllocations=1 activ" \
+  || echo "⚠️  NVreg_PreserveVideoMemoryAllocations LIPSĂ"
+
+echo ""
+echo "─── Docker NVIDIA runtime ───────────────────"
+docker info 2>/dev/null | grep -q nvidia \
+  && echo "✅ NVIDIA runtime prezent în Docker" \
+  || echo "❌ NVIDIA runtime LIPSĂ în Docker (nvidia-ctk runtime configure --runtime=docker)"
+
+echo ""
+echo "─── Baterie ─────────────────────────────────"
+LIMIT=$(cat /sys/class/power_supply/BAT0/charge_control_end_threshold 2>/dev/null)
+if [[ -n "$LIMIT" ]]; then
+  echo "✅ Charge limit: ${LIMIT}%"
+else
+  echo "⚠️  Charge limit nesetat"
+fi
+upower -i $(upower -e | grep BAT 2>/dev/null | head -1) 2>/dev/null \
+  | grep -E "state|percentage|energy-full" || true
+
+echo ""
+echo "─── Kernel / sysctl ─────────────────────────"
+echo "  Kernel: $(uname -r)"
+uname -r | grep -qE '6\.(1[89]|[2-9][0-9])|7\.' \
+  && echo "✅ Kernel 6.19+ (suport complet hardware)" \
+  || echo "⚠️  Kernel mai vechi — consideră upgrade la Fedora 44+"
+sysctl fs.inotify.max_user_watches 2>/dev/null | grep -q 524288 \
+  && echo "✅ inotify watches: 524288" \
+  || echo "⚠️  inotify watches mică (VS Code/Docker pot da ENOSPC)"
+sysctl vm.swappiness 2>/dev/null
+
+echo ""
+echo "─── ROCm devices ────────────────────────────"
+ls -l /dev/kfd /dev/dri/renderD* 2>/dev/null || echo "  (niciun device ROCm găsit)"
+echo "  HSA_OVERRIDE_GFX_VERSION=${HSA_OVERRIDE_GFX_VERSION:-<unset>}"
+
+echo ""
+echo "─── Btrfs Snapper ───────────────────────────────────"
+if command -v snapper &>/dev/null; then
+  echo "✅ Snapper instalat"
+  snapper -c root list-configs 2>/dev/null | grep -q root \
+    && echo "✅ Snapper root config activ" \
+    || echo "❌ Snapper root config LIPSĂ"
+  snapper -c home list-configs 2>/dev/null | grep -q home \
+    && echo "✅ Snapper home config activ" \
+    || echo "❌ Snapper home config LIPSĂ"
+  SNAP_COUNT=$(snapper -c root list 2>/dev/null | tail -n +4 | wc -l)
+  echo "  Snapshots root: $SNAP_COUNT"
+else
+  echo "❌ Snapper neinstalat"
+fi
+systemctl is-active --quiet snapper-timeline.timer \
+  && echo "✅ snapper-timeline.timer activ" \
+  || echo "❌ snapper-timeline.timer inactiv"
+systemctl is-active --quiet snapper-cleanup.timer \
+  && echo "✅ snapper-cleanup.timer activ" \
+  || echo "❌ snapper-cleanup.timer inactiv"
+test -f /etc/dnf/libdnf5-plugins/actions.d/snapper.actions \
+  && echo "✅ DNF5 snapper actions configurat" \
+  || echo "❌ DNF5 snapper actions LIPSĂ"
+systemctl is-active --quiet grub-btrfsd \
+  && echo "✅ grub-btrfsd activ (snapshot-uri în GRUB)" \
+  || echo "⚠️  grub-btrfsd inactiv"
+echo "  Btrfs filesystem:"
+sudo btrfs filesystem usage / 2>/dev/null | grep -E "Device size|Used|Free" | head -5 || true
+
+echo ""
+echo "─── Brave (native RPM) ──────────────────────"
+command -v brave-browser >/dev/null && echo "✅ Brave Browser (RPM)" || echo "❌ Brave Browser neinstalat"
+btrfs subvolume show ~/.config/BraveSoftware &>/dev/null \
+  && echo "✅ BraveSoftware subvolume izolat de /home snapshots" \
+  || echo "⚠️  BraveSoftware subvolume neconfigurat"
+
+echo ""
+echo "─── Flatpaks ────────────────────────────────"
+flatpak list 2>/dev/null | grep -iq spotify && echo "✅ Spotify" || echo "❌ Spotify"
+flatpak list 2>/dev/null | grep -iq ghostty && echo "✅ Ghostty" || echo "❌ Ghostty"
+flatpak list 2>/dev/null | grep -iq flatseal && echo "✅ Flatseal" || echo "❌ Flatseal"
+
+echo ""
+echo "─── GPU auto-switch ─────────────────────────"
+AC=$(cat /sys/class/power_supply/AC0/online 2>/dev/null || echo "?")
+[[ "$AC" == "1" ]] && echo "⚡ Pe AC (incarcator)" || echo "🔋 Pe baterie"
+echo "  GPU mode curent: $(supergfxctl -g 2>/dev/null || echo 'N/A')"
+systemctl is-active --quiet g14-gpu-switch.path \
+  && echo "✅ g14-gpu-switch.path activ" \
+  || echo "❌ g14-gpu-switch.path inactiv"
+systemctl is-enabled --quiet g14-gpu-boot.service \
+  && echo "✅ g14-gpu-boot.service enabled" \
+  || echo "❌ g14-gpu-boot.service disabled"
+echo "  Ollama env:"
+systemctl show ollama --property=Environment 2>/dev/null \
+  | tr ' ' '\n' | grep -E "CUDA|HIP|ROCR|NUM_GPU|HSA|VULKAN" || echo "  (Ollama inactiv)"
+echo "  Ultimele switch-uri:"
+tail -5 /var/log/g14-gpu-switch.log 2>/dev/null || echo "  (niciun log încă)"
+
+echo ""
+if command -v ollama &>/dev/null; then
+  echo "✅ Ollama instalat: $(ollama --version 2>/dev/null || echo 'versiune necunoscută')"
+  curl -s http://localhost:11434/api/tags 2>/dev/null | python3 -c \
+    "import json,sys; d=json.load(sys.stdin); [print('  📦', m['name']) for m in d.get('models',[])]" \
+    2>/dev/null || echo "  (serviciu oprit sau niciun model)"
+else
+  echo "❌ Ollama neinstalat"
+fi
+
+echo ""
+echo "─── Vulkan (780M) ───────────────────────────────────"
+if command -v vulkaninfo &>/dev/null; then
+  vulkaninfo --summary 2>/dev/null | grep -E "deviceName|driverVersion|apiVersion" | head -5
+  echo "✅ Vulkan OK"
+else
+  echo "❌ vulkaninfo nu e instalat"
+fi
+
+echo ""
+echo "=========================================="
+echo "IMPORTANT după primul run:"
+echo "  1. sudo reboot  (kernel params NVIDIA)"
+echo "  2. Log out/in   (grupuri docker/render/video)"
+echo "  3. p10k configure  (configurează Powerlevel10k)"
+echo "  4. sudo snapper -c root list (verifică snapshots)"
+echo "=========================================="

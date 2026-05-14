@@ -1,0 +1,134 @@
+# Powerlevel10k Instant Prompt
+if [[ -r "${XDG_CACHE_HOME:-$HOME/.cache}/p10k-instant-prompt-${(%):-%n}.zsh" ]]; then
+  source "${XDG_CACHE_HOME:-$HOME/.cache}/p10k-instant-prompt-${(%):-%n}.zsh"
+fi
+
+export ZSH="{{ user_home }}/.oh-my-zsh"
+ZSH_THEME="powerlevel10k/powerlevel10k"
+plugins=(git kubectl docker helm ansible terraform zsh-syntax-highlighting zsh-autosuggestions)
+
+{% if set_rocm_hsa_override %}
+export HSA_OVERRIDE_GFX_VERSION={{ rocm_hsa_override_value }}
+{% endif %}
+
+source $ZSH/oh-my-zsh.sh
+[[ ! -f ~/.p10k.zsh ]] || source ~/.p10k.zsh
+
+# ── Power management ──────────────────────────────────────────────
+eco_safe() {
+  powerprofilesctl set power-saver || return 1
+  sudo /usr/local/sbin/g14-eco-safe.sh
+}
+
+eco_off() {
+  powerprofilesctl set balanced || true
+}
+
+perf_mode() {
+  asusctl profile set Performance 2>/dev/null || true
+  powerprofilesctl set performance || true
+}
+
+alias eco-safe='eco_safe'
+alias eco-off='eco_off'
+alias perf-mode='perf_mode'
+alias beast-mode='asusctl profile set Performance && powerprofilesctl set performance || true'
+alias check-power='sudo powerstat -d 5'
+alias ppd='powerprofilesctl get || true'
+
+# ── GPU ───────────────────────────────────────────────────────────
+# Rulează o aplicație pe RTX 4070 (PRIME offload)
+alias gpu='__NV_PRIME_RENDER_OFFLOAD=1 __NV_PRIME_RENDER_OFFLOAD_PROVIDER=NVIDIA-G0 __GLX_VENDOR_LIBRARY_NAME=nvidia'
+alias check-gpu='nvidia-smi'
+alias gpu-watch='watch -n 0.5 nvidia-smi'
+
+# ROCm / iGPU
+alias rocm-info='rocminfo | grep -E -i "gfx|Name" | head -n 50'
+alias rocm-devs='ls -l /dev/kfd /dev/dri/renderD* 2>/dev/null || true'
+
+# ── Kubernetes ────────────────────────────────────────────────────
+alias k='kubectl'
+alias kx='kubectx'
+alias kn='kubens'
+alias kgp='kubectl get pods'
+alias kgpa='kubectl get pods -A'
+alias kgpaw='kubectl get pods -A -w'
+alias kl='kubectl logs'
+alias klf='kubectl logs -f'
+alias kd='kubectl describe'
+alias kds='kubectl describe service'
+alias kdp='kubectl describe pod'
+alias kex='kubectl exec -it'
+alias krm='kubectl delete'
+alias kctx='kubectx'
+source <(kubectl completion zsh) 2>/dev/null || true
+
+# ── Docker ────────────────────────────────────────────────────────
+{% raw %}
+alias dps='docker ps --format "table {{.Names}}\t{{.Status}}\t{{.Ports}}"'
+alias dstats='docker stats --format "table {{.Name}}\t{{.CPUPerc}}\t{{.MemUsage}}"'
+{% endraw %}
+alias dc='docker compose'
+alias dcu='docker compose up -d'
+alias dcd='docker compose down'
+alias dcl='docker compose logs -f'
+alias dprune='docker system prune -f'
+
+# ── DevOps tools ──────────────────────────────────────────────────
+alias tf='terraform'
+alias tfi='terraform init'
+alias tfp='terraform plan'
+alias tfa='terraform apply'
+
+# ── Sistem ────────────────────────────────────────────────────────
+alias battery='upower -i $(upower -e | grep BAT) | grep -E "state|percentage|energy-full"'
+alias charge-limit='cat /sys/class/power_supply/BAT0/charge_control_end_threshold'
+alias temps='watch -n 1 sensors'
+alias cpu-freq='watch -n 1 "grep MHz /proc/cpuinfo | head -16"'
+
+# ── Ollama ────────────────────────────────────────────────────────
+alias ollama-gpu='CUDA_VISIBLE_DEVICES=0 OLLAMA_NUM_GPU=999 ollama'
+alias ollama-vulkan='CUDA_VISIBLE_DEVICES= OLLAMA_VULKAN=1 HSA_OVERRIDE_GFX_VERSION={{ rocm_hsa_override_value }} ollama'
+alias ollama-status='systemctl status ollama'
+
+# ── Btrfs / Snapper ──────────────────────────────────────────────
+alias snap-list='sudo snapper -c root list'
+alias snap-home='sudo snapper -c home list'
+alias snap-diff='sudo snapper -c root status'
+alias snap-undo='sudo snapper -c root undochange'
+alias snap-create='sudo snapper -c root create -d'
+alias btrfs-usage='sudo btrfs filesystem usage /'
+alias btrfs-df='sudo btrfs filesystem df /'
+
+# ── GPU switch manual ─────────────────────────────────────────────
+# (auto-switch se face via udev, dar poți forța manual)
+gpu_to_ac() {
+  echo "→ Forțez modul AC (Hybrid + RTX 4070)..."
+  sudo /usr/local/sbin/g14-gpu-switch.sh ac
+  echo "✅ Gata. Ollama folosește acum CUDA (RTX 4070)"
+}
+gpu_to_battery() {
+  echo "→ Forțez modul baterie (Integrated 780M only)..."
+  sudo /usr/local/sbin/g14-gpu-switch.sh battery
+  echo "✅ Gata. Ollama folosește acum Vulkan (780M)"
+}
+gpu_status() {
+  echo "── GPU mode ──────────────────────────────"
+  supergfxctl -g 2>/dev/null || echo "supergfxctl indisponibil"
+  echo "── AC status ─────────────────────────────"
+  AC=$(cat /sys/class/power_supply/AC0/online 2>/dev/null || echo "?")
+  [[ "$AC" == "1" ]] && echo "⚡ Pe AC (incarcator)" || echo "🔋 Pe baterie"
+  echo "── Ollama GPU ────────────────────────────"
+  systemctl show ollama --property=Environment 2>/dev/null \
+    | tr ' ' '\n' | grep -E "CUDA|HIP|ROCR|NUM_GPU|VULKAN" || true
+  echo "── GPU Switch log (ultimele 5 intrari) ──"
+  tail -5 /var/log/g14-gpu-switch.log 2>/dev/null || echo "(niciun log)"
+}
+
+alias gpu-ac='gpu_to_ac'
+alias gpu-bat='gpu_to_battery'
+alias gpu-status='gpu_status'
+
+# DOCKER_BUILDKIT global
+export DOCKER_BUILDKIT=1
+export COMPOSE_DOCKER_CLI_BUILD=1

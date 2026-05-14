@@ -1,0 +1,8 @@
+*.retry
+*.bak
+*.swp
+*.swo
+*~
+.vault_pass
+inventory
+hosts

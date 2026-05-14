@@ -1,0 +1,1381 @@
+---
+- name: Master Setup Asus G14 GA402XI (Fedora 44 KDE Plasma 6 — Snapper + ROCm Vulkan + NVIDIA + GPU auto-switch)
+  hosts: localhost
+  connection: local
+  become: true
+  gather_facts: true
+
+  vars:
+    # Use the real interactive user even when running with sudo
+    real_user: "{{ ansible_env.SUDO_USER | default(ansible_user_id) }}"
+
+    # Keep numeric comparisons safe
+    fedora_ver: "{{ ansible_distribution_major_version | int }}"
+
+    # Some third-party repos lag behind the newest Fedora release
+    compat_fedora: "{{ (ansible_distribution_major_version | int) - 1 if (ansible_distribution_major_version | int) >= 43 else (ansible_distribution_major_version | int) }}"
+
+    # ASUS recommendation (asusctl/supergfxctl): prefer PPD to avoid TuneD overriding profiles.
+    # Override at runtime if you really want TuneD:
+    #   ansible-playbook ... -e power_stack=tuned
+    power_stack_default: "ppd"
+
+    # If PPD mode, remove tuned/tuned-ppd to prevent them from coming back
+    remove_tuned_packages: true
+
+    # ROCm (780M iGPU): optional dev headers/toolchain
+    install_rocm_devel: false
+
+    # ROCm (RDNA3 iGPU gfx1103 / 780M) — override to gfx1100 (most supported RDNA3 target)
+    set_rocm_hsa_override: true
+    rocm_hsa_override_value: "11.0.0"
+
+    # Btrfs Snapper snapshot/rollback settings
+    snapper_timeline_hourly: 5
+    snapper_timeline_daily: 7
+    snapper_timeline_weekly: 2
+    snapper_timeline_monthly: 1
+    snapper_number_limit: 50
+    snapper_space_limit: "0.5"
+    snapper_free_limit: "0.2"
+
+    # Battery charge limit (% to stop charging) — protects degraded battery
+    battery_charge_limit: 80
+    battery_charge_start: 20
+
+    # Install Ollama as systemd service
+    install_ollama: true
+
+    # GPU auto-switch on AC/battery
+    # on AC:      supergfxctl Hybrid  — display on 780M, RTX 4070 on-demand (PRIME offload)
+    # on battery: supergfxctl Integrated — all on 780M, RTX 4070 fully off
+    # Ollama follows the same pattern: CUDA on AC, ROCm/CPU on battery
+    gpu_ac_mode: "Hybrid"
+    gpu_battery_mode: "Integrated"
+
+  pre_tasks:
+    - name: Verify running on Fedora
+      assert:
+        that:
+          - ansible_distribution == 'Fedora'
+          - ansible_distribution_major_version | int >= 44
+        fail_msg: "This playbook targets Fedora 44+ KDE. Detected: {{ ansible_distribution }} {{ ansible_distribution_version }}"
+
+    - name: Resolve real user's home directory
+      getent:
+        database: passwd
+        key: "{{ real_user }}"
+
+    - name: Set derived paths
+      set_fact:
+        user_home: "{{ getent_passwd[real_user][4] }}"
+        zsh_custom: "{{ getent_passwd[real_user][4] }}/.oh-my-zsh/custom"
+        effective_power_stack: "{{ power_stack | default(power_stack_default) }}"
+
+    - name: Install prerequisites (needed by later tasks)
+      dnf:
+        name:
+          - dnf-plugins-core
+          - wget
+          - curl
+          - git
+          - flatpak
+          - util-linux-user
+          - distribution-gpg-keys
+        state: present
+        update_cache: yes
+
+  tasks:
+    # -------------------------------------------------------------------------
+    # 1) Conflicts — stop anything that will fight with our stack
+    # -------------------------------------------------------------------------
+    - name: Stop/disable TLP if present (conflicts with other power managers)
+      tags: [conflicts]
+      systemd:
+        name: tlp
+        state: stopped
+        enabled: no
+        masked: yes
+      ignore_errors: yes
+
+    # -------------------------------------------------------------------------
+    # 2) Power stack (PPD-first, recommended by asusctl/supergfxctl)
+    # -------------------------------------------------------------------------
+    - name: Stop/disable TuneD services if using PPD
+      tags: [power]
+      systemd:
+        name: "{{ item }}"
+        state: stopped
+        enabled: no
+        masked: yes
+      loop: [tuned, tuned-ppd]
+      when: effective_power_stack == 'ppd'
+      ignore_errors: yes
+
+    - name: Remove TuneD packages if using PPD
+      tags: [power]
+      dnf:
+        name:
+          - tuned
+          - tuned-ppd
+        state: absent
+      when: effective_power_stack == 'ppd' and (remove_tuned_packages | bool)
+      ignore_errors: yes
+
+    - name: Install + enable power-profiles-daemon (PPD)
+      tags: [power]
+      block:
+        - name: Install PPD
+          dnf:
+            name: power-profiles-daemon
+            state: present
+            allowerasing: yes
+
+        - name: Enable PPD service
+          systemd:
+            name: power-profiles-daemon
+            enabled: yes
+            state: started
+      when: effective_power_stack == 'ppd'
+      ignore_errors: yes
+
+    - name: Install + enable TuneD stack (only if explicitly requested)
+      tags: [power]
+      block:
+        - name: Install TuneD + tuned-ppd
+          dnf:
+            name:
+              - tuned
+              - tuned-ppd
+            state: present
+
+        - name: Disable PPD if using TuneD
+          systemd:
+            name: power-profiles-daemon
+            state: stopped
+            enabled: no
+            masked: yes
+          ignore_errors: yes
+
+        - name: Enable tuned services
+          systemd:
+            name: "{{ item }}"
+            enabled: yes
+            state: started
+            masked: no
+          loop:
+            - tuned
+            - tuned-ppd
+      when: effective_power_stack == 'tuned'
+      ignore_errors: yes
+
+    # -------------------------------------------------------------------------
+    # 3) Battery charge limit — protect degraded battery
+    # -------------------------------------------------------------------------
+    - name: Set battery charge limit via udev (persistent across reboots)
+      tags: [battery]
+      copy:
+        dest: /etc/udev/rules.d/80-battery.rules
+        mode: '0644'
+        content: |
+          # Protect battery from overcharging — start at {{ battery_charge_start }}%, stop at {{ battery_charge_limit }}%
+          SUBSYSTEM=="power_supply", KERNEL=="BAT0", \
+            ATTR{charge_control_start_threshold}="{{ battery_charge_start }}", \
+            ATTR{charge_control_end_threshold}="{{ battery_charge_limit }}"
+      notify: Reload udev rules
+
+    # -------------------------------------------------------------------------
+    # 4) SELinux (no ansible.posix dependency)
+    # -------------------------------------------------------------------------
+    - name: Read SELinux boolean domain_kernel_load_modules
+      tags: [selinux]
+      command: getsebool domain_kernel_load_modules
+      register: sebool_out
+      changed_when: false
+      failed_when: false
+
+    - name: Enable SELinux boolean domain_kernel_load_modules if needed
+      tags: [selinux]
+      command: setsebool -P domain_kernel_load_modules on
+      when: sebool_out.stdout is defined and ('off' in sebool_out.stdout)
+      failed_when: false
+
+    # -------------------------------------------------------------------------
+    # 5) RPM Fusion (Fedora 43+: import keys before installing release RPMs)
+    # -------------------------------------------------------------------------
+    - name: Check RPM Fusion key files from distribution-gpg-keys
+      tags: [repos]
+      stat:
+        path: "{{ item }}"
+      loop:
+        - "/usr/share/distribution-gpg-keys/rpmfusion/RPM-GPG-KEY-rpmfusion-free-fedora-{{ fedora_ver }}"
+        - "/usr/share/distribution-gpg-keys/rpmfusion/RPM-GPG-KEY-rpmfusion-free-fedora-2020"
+        - "/usr/share/distribution-gpg-keys/rpmfusion/RPM-GPG-KEY-rpmfusion-nonfree-fedora-{{ fedora_ver }}"
+        - "/usr/share/distribution-gpg-keys/rpmfusion/RPM-GPG-KEY-rpmfusion-nonfree-fedora-2020"
+      register: rpmfusion_key_stats
+
+    - name: Pick RPM Fusion key paths (prefer Fedora-specific, fallback to 2020)
+      tags: [repos]
+      set_fact:
+        rpmfusion_free_key: "{{ (rpmfusion_key_stats.results | selectattr('item','search','rpmfusion-free') | selectattr('stat.exists') | map(attribute='item') | list | first) | default('') }}"
+        rpmfusion_nonfree_key: "{{ (rpmfusion_key_stats.results | selectattr('item','search','rpmfusion-nonfree') | selectattr('stat.exists') | map(attribute='item') | list | first) | default('') }}"
+
+    - name: Fail if RPM Fusion keys are missing
+      tags: [repos]
+      fail:
+        msg: >
+          RPM Fusion keys not found under /usr/share/distribution-gpg-keys/rpmfusion/.
+          Ensure 'distribution-gpg-keys' is installed and provides rpmfusion keys.
+      when: rpmfusion_free_key | length == 0 or rpmfusion_nonfree_key | length == 0
+
+    - name: Import RPM Fusion free GPG key
+      tags: [repos]
+      rpm_key:
+        state: present
+        key: "{{ rpmfusion_free_key }}"
+
+    - name: Import RPM Fusion nonfree GPG key
+      tags: [repos]
+      rpm_key:
+        state: present
+        key: "{{ rpmfusion_nonfree_key }}"
+
+    - name: Install RPM Fusion release RPMs (non-interactive, GPG-checked)
+      tags: [repos]
+      command: >
+        dnf -y --setopt=localpkg_gpgcheck=1 install
+        https://mirrors.rpmfusion.org/free/fedora/rpmfusion-free-release-{{ fedora_ver }}.noarch.rpm
+        https://mirrors.rpmfusion.org/nonfree/fedora/rpmfusion-nonfree-release-{{ fedora_ver }}.noarch.rpm
+      args:
+        creates: /etc/yum.repos.d/rpmfusion-free.repo
+
+    # -------------------------------------------------------------------------
+    # 6) Other repos
+    # -------------------------------------------------------------------------
+    - name: Import Microsoft GPG key
+      tags: [repos]
+      rpm_key:
+        state: present
+        key: https://packages.microsoft.com/keys/microsoft.asc
+
+    - name: Add VS Code repo
+      tags: [repos]
+      yum_repository:
+        name: code
+        description: Visual Studio Code
+        baseurl: https://packages.microsoft.com/yumrepos/vscode
+        enabled: yes
+        gpgcheck: yes
+        gpgkey: https://packages.microsoft.com/keys/microsoft.asc
+        file: vscode
+
+    - name: Add Hashicorp repo file (official)
+      tags: [repos]
+      get_url:
+        url: https://rpm.releases.hashicorp.com/fedora/hashicorp.repo
+        dest: /etc/yum.repos.d/hashicorp.repo
+        mode: '0644'
+      retries: 3
+      delay: 5
+
+    - name: Pin Hashicorp repo to compat Fedora if needed
+      tags: [repos]
+      replace:
+        path: /etc/yum.repos.d/hashicorp.repo
+        regexp: '\$releasever'
+        replace: "{{ compat_fedora }}"
+      when: (fedora_ver | int) >= 43
+
+    - name: Fetch Docker CE repo file (official)
+      tags: [repos]
+      get_url:
+        url: https://download.docker.com/linux/fedora/docker-ce.repo
+        dest: /etc/yum.repos.d/docker-ce.repo
+        mode: '0644'
+      retries: 3
+      delay: 5
+
+    - name: Pin Docker repo to compat Fedora if needed
+      tags: [repos]
+      replace:
+        path: /etc/yum.repos.d/docker-ce.repo
+        regexp: '\$releasever'
+        replace: "{{ compat_fedora }}"
+      when: (fedora_ver | int) >= 43
+
+    - name: Add Brave Browser repo (official)
+      tags: [repos, brave]
+      yum_repository:
+        name: brave-browser
+        description: Brave Browser
+        baseurl: https://brave-browser-rpm-release.s3.brave.com/x86_64/
+        enabled: yes
+        gpgcheck: yes
+        gpgkey: https://brave-browser-rpm-release.s3.brave.com/brave-core.asc
+        file: brave-browser
+
+    - name: Import Brave Browser GPG key
+      tags: [repos, brave]
+      rpm_key:
+        state: present
+        key: https://brave-browser-rpm-release.s3.brave.com/brave-core.asc
+
+    - name: Enable Copr Asus Linux
+      tags: [repos]
+      command: dnf -y copr enable lukenukem/asus-linux
+      args:
+        creates: /etc/yum.repos.d/_copr:copr.fedorainfracloud.org:lukenukem:asus-linux.repo
+
+    - name: Enable Copr CoolerControl (force compat Fedora repo)
+      tags: [repos]
+      command: "dnf -y copr enable codifryed/CoolerControl fedora-{{ compat_fedora }}-x86_64"
+      args:
+        creates: /etc/yum.repos.d/_copr:copr.fedorainfracloud.org:codifryed:CoolerControl.repo
+      ignore_errors: yes
+
+    # -------------------------------------------------------------------------
+    # 7) Packages
+    # -------------------------------------------------------------------------
+    - name: Install All DNF Applications (Fedora 44 KDE + ASUS + ROCm + NVIDIA + Snapper)
+      tags: [packages]
+      dnf:
+        name:
+          # NVIDIA dGPU — RTX 4070
+          - akmod-nvidia
+          - xorg-x11-drv-nvidia
+          - xorg-x11-drv-nvidia-cuda
+          - xorg-x11-drv-nvidia-cuda-libs
+          - nvidia-settings
+          - nvidia-vaapi-driver
+          - nvidia-container-toolkit
+
+          # ASUS stack
+          - asusctl
+          - supergfxctl
+          - coolercontrol
+
+          # Docker + plugins
+          - docker-ce
+          - docker-ce-cli
+          - containerd.io
+          - docker-buildx-plugin
+          - docker-compose-plugin
+
+          # Dev tools
+          - terraform
+          - helm
+          - kubernetes-client
+
+          # Shell/tools
+          - vim-enhanced
+          - zsh
+          - code
+          - htop
+          - btop
+          - nvtop
+          - powerstat
+          - lm_sensors
+          - s-tui
+          - irqbalance
+          - preload
+          - atuin
+          - neovim
+          - tmux
+          - gh
+
+          # Modern CLI replacements
+          - bat
+          - eza
+          - ripgrep
+          - fd-find
+          - lazygit
+
+          # DevOps CLI
+          - jq
+          - yq
+          - k9s
+
+          # System utilities
+          - wl-clipboard
+          - fwupd
+          - nvme-cli
+
+          # Btrfs snapshot/rollback
+          - snapper
+          - libdnf5-plugin-actions
+          - btrfs-assistant
+          - inotify-tools
+          - btrfs-progs
+
+          # Media codecs (RPM Fusion)
+          - ffmpeg
+          - gstreamer1-plugins-ugly
+          - gstreamer1-plugins-bad-free
+          - gstreamer1-plugins-bad-free-extras
+
+          # Browser (native RPM, snapshot-isolated via .config/BraveSoftware subvolume)
+          - brave-browser
+
+          # Media/games
+          - steam
+          - mpv
+          - celluloid
+
+          # ROCm (AMD compute — iGPU 780M, Vulkan backend)
+          - rocm
+          - vulkan-loader
+          - vulkan-tools
+          - mesa-vulkan-drivers
+
+        state: present
+        update_cache: yes
+        allowerasing: yes
+      notify:
+        - Rebuild kernel modules
+
+    - name: Install ROCm development pack (optional)
+      tags: [packages, rocm]
+      dnf:
+        name:
+          - rocm-devel
+        state: present
+      when: install_rocm_devel | bool
+
+    # -------------------------------------------------------------------------
+    # 8) Kernel parameters — NVIDIA modeset + suspend fix
+    # -------------------------------------------------------------------------
+    - name: Check current kernel parameters
+      tags: [kernel, nvidia]
+      command: grubby --info=DEFAULT
+      register: grubby_info
+      changed_when: false
+
+    - name: Set kernel parameters for NVIDIA Wayland + suspend
+      tags: [kernel, nvidia]
+      command: >
+        grubby --update-kernel=ALL
+        --args="nvidia-drm.modeset=1 nvidia.NVreg_PreserveVideoMemoryAllocations=1"
+      when: "'nvidia-drm.modeset=1' not in grubby_info.stdout"
+
+    # -------------------------------------------------------------------------
+    # 9) sysctl — DevOps workload optimizations
+    # -------------------------------------------------------------------------
+    - name: Apply sysctl optimizations for DevOps workloads
+      tags: [sysctl]
+      copy:
+        dest: /etc/sysctl.d/99-devops.conf
+        mode: '0644'
+        content: |
+          # Memory
+          vm.swappiness=10
+          vm.dirty_ratio=15
+          vm.dirty_background_ratio=5
+          vm.vfs_cache_pressure=50
+
+          # Network — Docker/k8s
+          net.core.somaxconn=65535
+          net.core.netdev_max_backlog=65536
+          net.ipv4.tcp_max_syn_backlog=65536
+          net.ipv4.tcp_fastopen=3
+          net.ipv4.tcp_mtu_probing=1
+
+          # File descriptors — many containers/VS Code projects
+          fs.file-max=2097152
+          fs.inotify.max_user_watches=524288
+          fs.inotify.max_user_instances=512
+
+          # Huge pages for JVM (Spring Boot microservices)
+          vm.nr_hugepages=512
+      notify: Apply sysctl
+
+    # -------------------------------------------------------------------------
+    # 10) Services
+    # -------------------------------------------------------------------------
+    - name: Enable core services
+      tags: [services]
+      systemd:
+        name: "{{ item }}"
+        enabled: yes
+        state: started
+      loop:
+        - asusd
+        - supergfxd
+        - coolercontrold
+        - docker
+        - irqbalance
+        - preload
+        - fstrim.timer
+      ignore_errors: yes
+
+    - name: Enable PPD service (PPD mode)
+      tags: [services, power]
+      systemd:
+        name: power-profiles-daemon
+        enabled: yes
+        state: started
+      when: effective_power_stack == 'ppd'
+      ignore_errors: yes
+
+    # NVIDIA suspend/resume — CRITICAL — sem asta suspend e broken
+    - name: Enable NVIDIA suspend/resume/hibernate services
+      tags: [services, nvidia]
+      systemd:
+        name: "{{ item }}"
+        enabled: yes
+        state: started
+      loop:
+        - nvidia-suspend.service
+        - nvidia-hibernate.service
+        - nvidia-resume.service
+        - nvidia-persistenced.service
+      ignore_errors: yes
+
+    # -------------------------------------------------------------------------
+    # 11) Docker — NVIDIA runtime + daemon optimizations
+    # -------------------------------------------------------------------------
+    - name: Check if Docker has NVIDIA runtime configured
+      tags: [docker, nvidia]
+      command: grep -q nvidia /etc/docker/daemon.json
+      register: docker_nvidia_check
+      changed_when: false
+      failed_when: false
+
+    - name: Configure NVIDIA runtime for Docker
+      tags: [docker, nvidia]
+      command: nvidia-ctk runtime configure --runtime=docker
+      when: docker_nvidia_check.rc != 0
+      ignore_errors: yes
+      notify: Restart Docker
+
+    - name: Configure Docker daemon (NVIDIA runtime + log limits + BuildKit)
+      tags: [docker]
+      copy:
+        dest: /etc/docker/daemon.json
+        mode: '0644'
+        force: no   # do not overwrite if already customized
+        validate: "python3 -c 'import json; json.load(open(\"%s\"))'"
+        content: |
+          {
+            "runtimes": {
+              "nvidia": {
+                "path": "nvidia-container-runtime",
+                "runtimeArgs": []
+              }
+            },
+            "log-driver": "json-file",
+            "log-opts": {
+              "max-size": "10m",
+              "max-file": "3"
+            },
+            "storage-driver": "overlay2",
+            "max-concurrent-downloads": 10,
+            "max-concurrent-uploads": 10,
+            "features": {
+              "buildkit": true
+            },
+            "builder": {
+              "gc": {
+                "enabled": true,
+                "defaultKeepStorage": "20GB"
+              }
+            }
+          }
+      notify: Restart Docker
+
+    # -------------------------------------------------------------------------
+    # 12) Groups (Docker + ROCm device access)
+    # -------------------------------------------------------------------------
+    - name: Add user to docker + ROCm + render/video groups
+      tags: [groups]
+      user:
+        name: "{{ real_user }}"
+        groups: "docker,render,video"
+        append: yes
+
+    - name: Try loading amdgpu module (safe no-op if already loaded)
+      tags: [groups, rocm]
+      command: modprobe amdgpu
+      changed_when: false
+      failed_when: false
+
+    # -------------------------------------------------------------------------
+    # 13) ROCm HSA override (system-wide + zsh)
+    # -------------------------------------------------------------------------
+    - name: Set ROCm HSA override system-wide (profile.d)
+      tags: [rocm]
+      copy:
+        dest: /etc/profile.d/rocm-hsa-override.sh
+        mode: '0644'
+        content: |
+          # ROCm iGPU workaround (RDNA3 / 780M)
+          export HSA_OVERRIDE_GFX_VERSION={{ rocm_hsa_override_value }}
+      when: set_rocm_hsa_override | bool
+
+    # -------------------------------------------------------------------------
+    # 14) Btrfs Snapper — snapshot and rollback support
+    # -------------------------------------------------------------------------
+    - name: Create Snapper config for root subvolume
+      tags: [snapper, btrfs]
+      command: snapper -c root create-config /
+      args:
+        creates: /etc/snapper/configs/root
+
+    - name: Create Snapper config for home subvolume
+      tags: [snapper, btrfs]
+      command: snapper -c home create-config /home
+      args:
+        creates: /etc/snapper/configs/home
+
+    - name: Configure Snapper root retention policy
+      tags: [snapper, btrfs]
+      copy:
+        dest: /etc/snapper/configs/root
+        mode: '0640'
+        content: |
+          SUBVOLUME="/"
+          FSTYPE="btrfs"
+          QGROUP=""
+          SPACE_LIMIT="{{ snapper_space_limit }}"
+          FREE_LIMIT="{{ snapper_free_limit }}"
+          ALLOW_USERS="{{ real_user }}"
+          ALLOW_GROUPS=""
+          SYNC_ACL="yes"
+          BACKGROUND_COMPARISON="yes"
+          NUMBER_CLEANUP="yes"
+          NUMBER_MIN_AGE="1800"
+          NUMBER_LIMIT="{{ snapper_number_limit }}"
+          NUMBER_LIMIT_IMPORTANT="10"
+          TIMELINE_CREATE="yes"
+          TIMELINE_CLEANUP="yes"
+          TIMELINE_MIN_AGE="1800"
+          TIMELINE_LIMIT_HOURLY="{{ snapper_timeline_hourly }}"
+          TIMELINE_LIMIT_DAILY="{{ snapper_timeline_daily }}"
+          TIMELINE_LIMIT_WEEKLY="{{ snapper_timeline_weekly }}"
+          TIMELINE_LIMIT_MONTHLY="{{ snapper_timeline_monthly }}"
+          TIMELINE_LIMIT_YEARLY="0"
+          EMPTY_PRE_POST_CLEANUP="yes"
+          EMPTY_PRE_POST_MIN_AGE="3600"
+
+    - name: Configure Snapper home retention (less aggressive)
+      tags: [snapper, btrfs]
+      copy:
+        dest: /etc/snapper/configs/home
+        mode: '0640'
+        content: |
+          SUBVOLUME="/home"
+          FSTYPE="btrfs"
+          QGROUP=""
+          SPACE_LIMIT="{{ snapper_space_limit }}"
+          FREE_LIMIT="{{ snapper_free_limit }}"
+          ALLOW_USERS="{{ real_user }}"
+          ALLOW_GROUPS=""
+          SYNC_ACL="yes"
+          BACKGROUND_COMPARISON="yes"
+          NUMBER_CLEANUP="yes"
+          NUMBER_MIN_AGE="1800"
+          NUMBER_LIMIT="20"
+          NUMBER_LIMIT_IMPORTANT="10"
+          TIMELINE_CREATE="no"
+          TIMELINE_CLEANUP="yes"
+          TIMELINE_MIN_AGE="1800"
+          TIMELINE_LIMIT_HOURLY="0"
+          TIMELINE_LIMIT_DAILY="0"
+          TIMELINE_LIMIT_WEEKLY="0"
+          TIMELINE_LIMIT_MONTHLY="0"
+          TIMELINE_LIMIT_YEARLY="0"
+          EMPTY_PRE_POST_CLEANUP="yes"
+          EMPTY_PRE_POST_MIN_AGE="3600"
+
+    - name: Fix SELinux context for /.snapshots
+      tags: [snapper, btrfs, selinux]
+      command: restorecon -RFv /.snapshots
+      changed_when: false
+      failed_when: false
+
+    - name: Fix SELinux context for /home/.snapshots
+      tags: [snapper, btrfs, selinux]
+      command: restorecon -RFv /home/.snapshots
+      changed_when: false
+      failed_when: false
+
+    - name: Prevent updatedb from indexing .snapshots
+      tags: [snapper, btrfs]
+      lineinfile:
+        path: /etc/updatedb.conf
+        regexp: '^PRUNENAMES'
+        line: 'PRUNENAMES = ".snapshots"'
+        create: yes
+
+    - name: Ensure GRUB menu is always visible (required for snapshot boot)
+      tags: [snapper, btrfs, grub]
+      command: grub2-editenv - unset menu_auto_hide
+      changed_when: false
+      failed_when: false
+
+    - name: Enable Snapper timeline and cleanup timers
+      tags: [snapper, btrfs]
+      systemd:
+        name: "{{ item }}"
+        enabled: yes
+        state: started
+      loop:
+        - snapper-timeline.timer
+        - snapper-cleanup.timer
+
+    # -------------------------------------------------------------------------
+    # 15) DNF5 Snapper actions — automatic pre/post snapshots on every transaction
+    # -------------------------------------------------------------------------
+    - name: Create DNF5 actions directory
+      tags: [snapper, btrfs]
+      file:
+        path: /etc/dnf/libdnf5-plugins/actions.d
+        state: directory
+        mode: '0755'
+
+    - name: Install DNF5 Snapper pre/post snapshot actions (SysGuides format)
+      tags: [snapper, btrfs]
+      copy:
+        dest: /etc/dnf/libdnf5-plugins/actions.d/snapper.actions
+        mode: '0644'
+        content: |
+          # Get snapshot description
+          pre_transaction::::/usr/bin/sh -c echo\ "tmp.cmd=$(ps\ -o\ command\ --no-headers\ -p\ '${pid}')"
+
+          # Creates pre snapshot before the transaction
+          pre_transaction::::/usr/bin/sh -c echo\ "tmp.snapper_pre_number=$(snapper\ create\ -t\ pre\ -c\ number\ -p\ -d\ '${tmp.cmd}')"
+
+          # Creates post snapshot after the transaction, cleans up tmp vars
+          post_transaction::::/usr/bin/sh -c [\ -n\ "${tmp.snapper_pre_number}"\ ]\ &&\ snapper\ create\ -t\ post\ --pre-number\ "${tmp.snapper_pre_number}"\ -c\ number\ -d\ "${tmp.cmd}"\ ;\ echo\ tmp.snapper_pre_number\ ;\ echo\ tmp.cmd
+
+    # -------------------------------------------------------------------------
+    # 16) grub-btrfs — boot into snapshots from GRUB menu
+    # -------------------------------------------------------------------------
+    - name: Check if grub-btrfs is installed
+      tags: [snapper, btrfs, grub]
+      stat:
+        path: /etc/default/grub-btrfs/config
+      register: grub_btrfs_installed
+
+    - name: Clone grub-btrfs repository (pinned to v4.14 — latest master has bugs)
+      tags: [snapper, btrfs, grub]
+      git:
+        repo: https://github.com/Antynea/grub-btrfs.git
+        dest: /tmp/grub-btrfs
+        version: v4.14
+      when: not grub_btrfs_installed.stat.exists
+
+    - name: Apply Fedora-specific config before build (sed-based, per SysGuides)
+      tags: [snapper, btrfs, grub]
+      shell: |
+        sed -i.bkp \
+          -e '/^#GRUB_BTRFS_SNAPSHOT_KERNEL_PARAMETERS=/a \
+        GRUB_BTRFS_SNAPSHOT_KERNEL_PARAMETERS="rd.live.overlay.overlayfs=1"' \
+          -e '/^#GRUB_BTRFS_GRUB_DIRNAME=/a \
+        GRUB_BTRFS_GRUB_DIRNAME="/boot/grub2"' \
+          -e '/^#GRUB_BTRFS_MKCONFIG=/a \
+        GRUB_BTRFS_MKCONFIG=/usr/bin/grub2-mkconfig' \
+          -e '/^#GRUB_BTRFS_SCRIPT_CHECK=/a \
+        GRUB_BTRFS_SCRIPT_CHECK=grub2-script-check' \
+          config
+      args:
+        chdir: /tmp/grub-btrfs
+      when: not grub_btrfs_installed.stat.exists
+
+    - name: Build and install grub-btrfs
+      tags: [snapper, btrfs, grub]
+      command: make install
+      args:
+        chdir: /tmp/grub-btrfs
+        creates: /etc/default/grub-btrfs/config
+      when: not grub_btrfs_installed.stat.exists
+      notify: Regenerate GRUB config
+
+    - name: Cleanup grub-btrfs source
+      tags: [snapper, btrfs, grub]
+      file:
+        path: /tmp/grub-btrfs
+        state: absent
+
+    - name: Enable grub-btrfsd daemon (auto-updates GRUB on new snapshots)
+      tags: [snapper, btrfs, grub]
+      systemd:
+        name: grub-btrfsd
+        enabled: yes
+        state: started
+        daemon_reload: yes
+      ignore_errors: yes
+
+    - name: Create initial root snapshot
+      tags: [snapper, btrfs]
+      command: snapper -c root create -d "Post-ansible initial snapshot"
+      changed_when: true
+
+    # -------------------------------------------------------------------------
+    # 16b) KDE sddm subvolume — prevents login issues on read-only snapshots
+    # -------------------------------------------------------------------------
+    - name: Check if /var/lib/sddm is already a btrfs subvolume
+      tags: [snapper, btrfs, kde]
+      command: btrfs subvolume show /var/lib/sddm
+      register: sddm_subvol_check
+      changed_when: false
+      failed_when: false
+
+    - name: Create sddm btrfs subvolume for KDE (prevents login issues on snapshot boot)
+      tags: [snapper, btrfs, kde]
+      block:
+        - name: Get root Btrfs device
+          shell: findmnt -n -o SOURCE /
+          register: btrfs_root_device
+          changed_when: false
+
+        - name: Mount top-level Btrfs (subvolid=5)
+          command: "mount -o subvolid=5 {{ btrfs_root_device.stdout.split('[')[0] }} /mnt"
+          changed_when: true
+
+        - name: Create sddm subvolume
+          command: btrfs subvolume create /mnt/sddm
+          args:
+            creates: /mnt/sddm
+
+        - name: Unmount top-level Btrfs
+          command: umount /mnt
+          changed_when: true
+
+        - name: Backup existing sddm directory
+          command: mv -f /var/lib/sddm /var/lib/sddm.backup
+          args:
+            removes: /var/lib/sddm
+          failed_when: false
+
+        - name: Create sddm mount point
+          file:
+            path: /var/lib/sddm
+            state: directory
+            mode: '0750'
+            owner: sddm
+            group: sddm
+
+        - name: Add sddm subvolume to fstab
+          lineinfile:
+            path: /etc/fstab
+            regexp: 'subvol=sddm.*\/var\/lib\/sddm'
+            line: "{{ btrfs_root_device.stdout.split('[')[0] }}  /var/lib/sddm  btrfs  subvol=sddm,compress=zstd:1  0  0"
+            state: present
+
+        - name: Mount sddm subvolume
+          command: mount /var/lib/sddm
+          changed_when: true
+
+        - name: Restore sddm data from backup
+          shell: cp -arv /var/lib/sddm.backup/. /var/lib/sddm/ && rm -rf /var/lib/sddm.backup
+          args:
+            removes: /var/lib/sddm.backup
+          failed_when: false
+
+        - name: Restore SELinux context for sddm
+          command: restorecon -RFv /var/lib/sddm
+          changed_when: false
+          failed_when: false
+      when: sddm_subvol_check.rc != 0
+
+    # -------------------------------------------------------------------------
+    # 16c) Brave browser subvolume — keeps Brave data out of /home snapshots
+    # -------------------------------------------------------------------------
+    - name: Ensure .config exists for the user
+      tags: [snapper, btrfs, brave]
+      become_user: "{{ real_user }}"
+      file:
+        path: "{{ user_home }}/.config"
+        state: directory
+        mode: '0700'
+
+    - name: Check if .config/BraveSoftware is already a btrfs subvolume
+      tags: [snapper, btrfs, brave]
+      become_user: "{{ real_user }}"
+      command: "btrfs subvolume show {{ user_home }}/.config/BraveSoftware"
+      register: brave_subvol_check
+      changed_when: false
+      failed_when: false
+
+    - name: Create BraveSoftware btrfs subvolume (isolates Brave from /home snapshots)
+      tags: [snapper, btrfs, brave]
+      block:
+        - name: Backup existing BraveSoftware directory (if any)
+          become_user: "{{ real_user }}"
+          command: "mv -f {{ user_home }}/.config/BraveSoftware {{ user_home }}/.config/BraveSoftware-old"
+          args:
+            removes: "{{ user_home }}/.config/BraveSoftware"
+          failed_when: false
+
+        - name: Create BraveSoftware subvolume
+          become_user: "{{ real_user }}"
+          command: "btrfs subvolume create {{ user_home }}/.config/BraveSoftware"
+          args:
+            creates: "{{ user_home }}/.config/BraveSoftware"
+
+        - name: Restore BraveSoftware data from backup (if any)
+          become_user: "{{ real_user }}"
+          shell: "cp -arv {{ user_home }}/.config/BraveSoftware-old/. {{ user_home }}/.config/BraveSoftware/ && rm -rf {{ user_home }}/.config/BraveSoftware-old"
+          args:
+            removes: "{{ user_home }}/.config/BraveSoftware-old"
+          failed_when: false
+
+        - name: Restore SELinux context for BraveSoftware
+          become_user: "{{ real_user }}"
+          command: "restorecon -RFv {{ user_home }}/.config/BraveSoftware"
+          changed_when: false
+          failed_when: false
+      when: brave_subvol_check.rc != 0
+
+    # -------------------------------------------------------------------------
+    # 17) Eco-safe tuning script
+    # -------------------------------------------------------------------------
+    - name: Install eco-safe tuning script
+      tags: [power]
+      copy:
+        src: files/g14-eco-safe.sh
+        dest: /usr/local/sbin/g14-eco-safe.sh
+        mode: '0755'
+
+    # -------------------------------------------------------------------------
+    # 18) GPU auto-switch — 780M on battery, RTX 4070 Hybrid on AC
+    # -------------------------------------------------------------------------
+
+    - name: Install GPU auto-switch script
+      tags: [gpu]
+      template:
+        src: templates/g14-gpu-switch.sh.j2
+        dest: /usr/local/sbin/g14-gpu-switch.sh
+        mode: '0755'
+
+    # udev rule — triggers the script on AC connect/disconnect
+    - name: Install udev rule for GPU auto-switch on AC/battery
+      tags: [gpu]
+      copy:
+        dest: /etc/udev/rules.d/99-g14-gpu-switch.rules
+        mode: '0644'
+        content: |
+          # G14 GA402XI — auto GPU switch on AC/battery
+          # AC connected  → Hybrid (RTX 4070 available via PRIME)
+          SUBSYSTEM=="power_supply", KERNEL=="AC0", ATTR{online}=="1", \
+            RUN+="/usr/local/sbin/g14-gpu-switch.sh ac"
+
+          # AC disconnected → Integrated (780M only, RTX 4070 fully off)
+          SUBSYSTEM=="power_supply", KERNEL=="AC0", ATTR{online}=="0", \
+            RUN+="/usr/local/sbin/g14-gpu-switch.sh battery"
+      notify: Reload udev rules
+
+    # Systemd path unit — fallback for cases where udev misses the event
+    - name: Install systemd path watcher for AC status
+      tags: [gpu]
+      copy:
+        dest: /etc/systemd/system/g14-gpu-switch.path
+        mode: '0644'
+        content: |
+          [Unit]
+          Description=Watch AC power status for GPU auto-switch
+          After=multi-user.target
+
+          [Path]
+          PathChanged=/sys/class/power_supply/AC0/online
+
+          [Install]
+          WantedBy=multi-user.target
+
+    - name: Install systemd service pentru GPU switch path trigger
+      tags: [gpu]
+      copy:
+        dest: /etc/systemd/system/g14-gpu-switch.service
+        mode: '0644'
+        content: |
+          [Unit]
+          Description=G14 GPU auto-switch on AC/battery
+          After=multi-user.target
+
+          [Service]
+          Type=oneshot
+          ExecStart=/bin/bash -c '\
+            STATUS=$(cat /sys/class/power_supply/AC0/online 2>/dev/null || echo 0); \
+            if [[ "$STATUS" == "1" ]]; then \
+              /usr/local/sbin/g14-gpu-switch.sh ac; \
+            else \
+              /usr/local/sbin/g14-gpu-switch.sh battery; \
+            fi'
+          RemainAfterExit=no
+
+    - name: Enable GPU switch path watcher
+      tags: [gpu]
+      systemd:
+        name: g14-gpu-switch.path
+        enabled: yes
+        state: started
+        daemon_reload: yes
+
+    # Boot init script — applies the correct state at startup
+    - name: Install GPU switch boot init service
+      tags: [gpu]
+      copy:
+        dest: /etc/systemd/system/g14-gpu-boot.service
+        mode: '0644'
+        content: |
+          [Unit]
+          Description=G14 GPU mode init at boot
+          After=multi-user.target asusd.service supergfxd.service
+          Wants=asusd.service supergfxd.service
+
+          [Service]
+          Type=oneshot
+          ExecStart=/bin/bash -c '\
+            STATUS=$(cat /sys/class/power_supply/AC0/online 2>/dev/null || echo 0); \
+            sleep 3; \
+            if [[ "$STATUS" == "1" ]]; then \
+              /usr/local/sbin/g14-gpu-switch.sh ac; \
+            else \
+              /usr/local/sbin/g14-gpu-switch.sh battery; \
+            fi'
+          RemainAfterExit=yes
+
+          [Install]
+          WantedBy=multi-user.target
+
+    - name: Enable GPU boot init service
+      tags: [gpu]
+      systemd:
+        name: g14-gpu-boot.service
+        enabled: yes
+        daemon_reload: yes
+
+    # -------------------------------------------------------------------------
+    # 19) Ollama (optional) — systemd service, Vulkan on 780M / CUDA on RTX 4070
+    # -------------------------------------------------------------------------
+    - name: Download Ollama install script
+      tags: [ollama]
+      get_url:
+        url: https://ollama.com/install.sh
+        dest: /tmp/ollama-install.sh
+        mode: '0755'
+      retries: 3
+      delay: 5
+      when: install_ollama | bool
+
+    - name: Install Ollama
+      tags: [ollama]
+      command: /tmp/ollama-install.sh
+      args:
+        creates: /usr/local/bin/ollama
+      when: install_ollama | bool
+
+    - name: Cleanup Ollama install script
+      tags: [ollama]
+      file:
+        path: /tmp/ollama-install.sh
+        state: absent
+      when: install_ollama | bool
+
+    - name: Create Ollama service override directory
+      tags: [ollama]
+      file:
+        path: /etc/systemd/system/ollama.service.d
+        state: directory
+        mode: '0755'
+      when: install_ollama | bool
+
+    - name: Configure Ollama service override — initial state (AC assumed, CUDA)
+      tags: [ollama]
+      copy:
+        dest: /etc/systemd/system/ollama.service.d/override.conf
+        mode: '0644'
+        force: no   # g14-gpu-switch.sh will overwrite at runtime
+        content: |
+          [Service]
+          Environment="OLLAMA_HOST=0.0.0.0:11434"
+          Environment="OLLAMA_NUM_GPU=999"
+          Environment="OLLAMA_FLASH_ATTENTION=1"
+          Environment="OLLAMA_MAX_LOADED_MODELS=2"
+          Environment="CUDA_VISIBLE_DEVICES=0"
+          Environment="OLLAMA_VULKAN=0"
+      when: install_ollama | bool
+      notify: Reload and restart Ollama
+
+    - name: Install Ollama Vulkan override for 780M (battery/integrated mode)
+      tags: [ollama, rocm]
+      copy:
+        dest: /etc/systemd/system/ollama.service.d/vulkan.conf
+        mode: '0644'
+        content: |
+          # Vulkan compute backend for 780M (RDNA3 gfx1103)
+          # This file is managed by g14-gpu-switch.sh at runtime
+          # Active only when GPU mode is Integrated (battery)
+          # On AC, override.conf takes precedence with CUDA
+      when: install_ollama | bool
+
+    - name: Enable Ollama service
+      tags: [ollama]
+      systemd:
+        name: ollama
+        enabled: yes
+        state: started
+        daemon_reload: yes
+      when: install_ollama | bool
+      ignore_errors: yes
+
+    # -------------------------------------------------------------------------
+    # 20) Fonts
+    # -------------------------------------------------------------------------
+    - name: Create font directory
+      tags: [fonts]
+      become_user: "{{ real_user }}"
+      file:
+        path: "{{ user_home }}/.local/share/fonts"
+        state: directory
+        mode: '0755'
+
+    - name: Download Meslo NF Fonts
+      tags: [fonts]
+      become_user: "{{ real_user }}"
+      get_url:
+        url: "https://github.com/romkatv/powerlevel10k-media/raw/master/{{ item | replace(' ', '%20') }}"
+        dest: "{{ user_home }}/.local/share/fonts/{{ item }}"
+      retries: 3
+      delay: 5
+      loop:
+        - "MesloLGS NF Regular.ttf"
+        - "MesloLGS NF Bold.ttf"
+        - "MesloLGS NF Italic.ttf"
+        - "MesloLGS NF Bold Italic.ttf"
+      register: fonts_dl
+
+    - name: Update font cache
+      tags: [fonts]
+      become_user: "{{ real_user }}"
+      command: fc-cache -f
+      when: fonts_dl.changed
+
+    # -------------------------------------------------------------------------
+    # 21) Zsh / Oh-My-Zsh / P10k
+    # -------------------------------------------------------------------------
+    - name: Install Oh My Zsh
+      tags: [zsh]
+      become_user: "{{ real_user }}"
+      shell: sh -c "$(curl -fsSL https://raw.githubusercontent.com/ohmyzsh/ohmyzsh/master/tools/install.sh)" "" --unattended
+      args:
+        creates: "{{ user_home }}/.oh-my-zsh"
+
+    - name: Install Powerlevel10k theme
+      tags: [zsh]
+      become_user: "{{ real_user }}"
+      git:
+        repo: "https://github.com/romkatv/powerlevel10k.git"
+        dest: "{{ zsh_custom }}/themes/powerlevel10k"
+        depth: 1
+
+    - name: Clone ZSH Syntax Highlighting
+      tags: [zsh]
+      become_user: "{{ real_user }}"
+      git:
+        repo: "https://github.com/zsh-users/zsh-syntax-highlighting.git"
+        dest: "{{ zsh_custom }}/plugins/zsh-syntax-highlighting"
+        depth: 1
+
+    - name: Clone ZSH Autosuggestions
+      tags: [zsh]
+      become_user: "{{ real_user }}"
+      git:
+        repo: "https://github.com/zsh-users/zsh-autosuggestions.git"
+        dest: "{{ zsh_custom }}/plugins/zsh-autosuggestions"
+        depth: 1
+
+    - name: Set Zsh as default shell
+      tags: [zsh]
+      user:
+        name: "{{ real_user }}"
+        shell: /bin/zsh
+
+    # FIX: backup existing .zshrc, do not overwrite on re-run
+    - name: Backup existing .zshrc if present
+      tags: [zsh]
+      copy:
+        src: "{{ user_home }}/.zshrc"
+        dest: "{{ user_home }}/.zshrc.bak"
+        remote_src: yes
+        force: no
+      become_user: "{{ real_user }}"
+      failed_when: false
+
+    - name: Generate .zshrc (only if not already present)
+      tags: [zsh]
+      become_user: "{{ real_user }}"
+      template:
+        src: templates/zshrc.j2
+        dest: "{{ user_home }}/.zshrc"
+        force: no
+
+    - name: Add atuin init to .zshrc
+      tags: [zsh, atuin]
+      become_user: "{{ real_user }}"
+      lineinfile:
+        path: "{{ user_home }}/.zshrc"
+        line: 'eval "$(atuin init zsh)"'
+        state: present
+
+    # -------------------------------------------------------------------------
+    # 22) Flatpak (KDE — no GNOME Extension Manager)
+    # -------------------------------------------------------------------------
+    - name: Add Flathub repo (idempotent)
+      tags: [flatpak]
+      command: flatpak remote-add --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
+      changed_when: false
+
+    - name: Check installed Flatpaks
+      tags: [flatpak]
+      command: flatpak list --app --columns=application
+      register: flatpak_list
+      changed_when: false
+
+    - name: Install Flatpaks
+      tags: [flatpak]
+      command: "flatpak install -y flathub {{ item }}"
+      loop:
+        - com.spotify.Client
+        - com.mitchellh.ghostty
+        - com.github.tchx84.Flatseal
+      when: item not in flatpak_list.stdout
+
+    # -------------------------------------------------------------------------
+    # 23) Additional CLI tools
+    # -------------------------------------------------------------------------
+    - name: Install gh-dash extension
+      tags: [tools]
+      become_user: "{{ real_user }}"
+      command: gh extension install dlvhdr/gh-dash
+      args:
+        creates: "{{ user_home }}/.local/share/gh/extensions/gh-dash"
+
+    - name: Check if television (tv) is already installed
+      tags: [tools, television]
+      stat:
+        path: /usr/local/bin/tv
+      register: tv_bin
+
+    - name: Get latest television release URL
+      tags: [tools, television]
+      uri:
+        url: https://api.github.com/repos/alexpasmantier/television/releases/latest
+        return_content: yes
+      register: tv_release
+      when: not tv_bin.stat.exists
+
+    - name: Download television binary
+      tags: [tools, television]
+      get_url:
+        url: "{{ tv_release.json.assets | selectattr('name', 'search', 'x86_64-unknown-linux-musl.tar.gz') | map(attribute='browser_download_url') | first }}"
+        dest: /tmp/television.tar.gz
+        mode: '0644'
+      when: not tv_bin.stat.exists
+
+    - name: Extract and install television binary
+      tags: [tools, television]
+      shell: |
+        tar -xzf /tmp/television.tar.gz -C /tmp
+        install -m 0755 /tmp/tv /usr/local/bin/tv
+        rm -f /tmp/television.tar.gz /tmp/tv
+      args:
+        creates: /usr/local/bin/tv
+      when: not tv_bin.stat.exists
+
+    - name: Install Radar (Kubernetes visibility tool)
+      tags: [tools, radar]
+      shell: curl -fsSL https://raw.githubusercontent.com/skyhook-io/radar/main/install.sh | bash
+      args:
+        creates: /usr/local/bin/radar
+
+    # -------------------------------------------------------------------------
+    # 24) Health check script
+    # -------------------------------------------------------------------------
+    - name: Create Final Validation Script
+      tags: [healthcheck]
+      template:
+        src: templates/check_system.sh.j2
+        dest: "{{ user_home }}/check_system.sh"
+        mode: '0755'
+        owner: "{{ real_user }}"
+
+  handlers:
+    - name: Reload udev rules
+      shell: udevadm control --reload-rules && udevadm trigger
+
+    - name: Apply sysctl
+      command: sysctl --system
+
+    - name: Restart Docker
+      systemd:
+        name: docker
+        state: restarted
+
+    - name: Reload and restart Ollama
+      systemd:
+        name: ollama
+        state: restarted
+        daemon_reload: yes
+      ignore_errors: yes
+
+    - name: Regenerate GRUB config
+      command: grub2-mkconfig -o /boot/grub2/grub.cfg
+      failed_when: false
+
+    - name: Rebuild kernel modules
+      block:
+        - name: Build akmods for running kernel (NVIDIA compile)
+          command: "akmods --force --kernels {{ ansible_kernel }}"
+          register: akmods_out
+          changed_when: true
+          failed_when: false
+
+        - name: Regenerate initramfs for running kernel
+          command: "dracut --force --kver {{ ansible_kernel }}"
+          register: dracut_out
+          changed_when: true
+          failed_when: false
+
+  post_tasks:
+    - name: Execute Validation
+      become_user: "{{ real_user }}"
+      shell: "{{ user_home }}/check_system.sh"
+      register: final_status
+      changed_when: false
+
+    - name: Show Final Status
+      debug:
+        var: final_status.stdout_lines
+
+    - name: Final reminders
+      debug:
+        msg:
+          - "════════════════════════════════════════════════"
+          - "✅ Fedora 44 KDE + Snapper setup complete!"
+          - "────────────────────────────────────────────────"
+          - "REQUIRED after this playbook:"
+          - "  1. sudo reboot  — activates NVIDIA kernel params (modeset + suspend)"
+          - "  2. Log out/in   — activates docker/render/video groups"
+          - "  3. p10k configure — configures Powerlevel10k theme"
+          - "────────────────────────────────────────────────"
+          - "GPU AUTO-SWITCH:"
+          - "  On AC:      Hybrid  (RTX 4070 via PRIME, Ollama CUDA)"
+          - "  On battery: Integrated (780M Vulkan, RTX 4070 fully off)"
+          - "  Manual: gpu-ac | gpu-bat | gpu-status"
+          - "  Log:    tail -f /var/log/g14-gpu-switch.log"
+          - "────────────────────────────────────────────────"
+          - "BTRFS SNAPSHOTS:"
+          - "  sudo snapper -c root list        # list root snapshots"
+          - "  sudo snapper -c root undochange N..M  # rollback changes"
+          - "  DNF auto-snapshots: pre/post on every dnf transaction"
+          - "  GRUB menu: boot into any snapshot on failure"
+          - "────────────────────────────────────────────────"
+          - "OLLAMA (780M Vulkan on battery, CUDA on AC):"
+          - "  ollama pull qwen2.5:7b     # ~4.7GB"
+          - "  ollama run qwen2.5:7b      # auto GPU based on power"
+          - "  gpu-watch                  # real-time GPU monitoring"
+          - "────────────────────────────────────────────────"
+          - "POST-REBOOT VERIFICATION:"
+          - "  ~/check_system.sh"
+          - "════════════════════════════════════════════════"
