@@ -18,20 +18,82 @@ This is a complete walkthrough from a blank NVMe to a fully configured system wi
 
 ---
 
-## Phase 1: Install Fedora 44 KDE (manual)
+## Phase 1: Install Fedora 44 KDE
 
-### 1.1 Download and boot
+You have two options:
+
+### Option A: Automated install with Kickstart (recommended)
+
+The included `kickstart/ks.cfg` automates everything — partitions, subvolumes, user creation, and system update. You just boot and walk away.
+
+**⚠️ WARNING: The Kickstart wipes the entire NVMe disk!**
+
+#### Step 1: Flash the Fedora 44 KDE Live USB
+
+```bash
+sudo dd if=Fedora-KDE-Live-x86_64-44-*.iso of=/dev/sdX bs=4M status=progress
+```
+
+#### Step 2: Copy the Kickstart file to the USB
+
+Mount the USB and copy `ks.cfg` to its root:
+
+```bash
+# Mount the USB (adjust device as needed)
+sudo mount /dev/sdX1 /mnt
+sudo cp kickstart/ks.cfg /mnt/
+sudo umount /mnt
+```
+
+Or serve it over HTTP from another machine:
+
+```bash
+cd kickstart && python3 -m http.server 8080
+```
+
+#### Step 3: Boot and point to the Kickstart
+
+Boot the ASUS G14 from USB (press **Escape** at boot for the BIOS boot menu).
+
+At the GRUB menu, press **E** to edit the boot entry and append one of:
+
+```
+# If ks.cfg is on the USB root:
+inst.ks=hd:LABEL=Fedora-KDE-Live-44:/ks.cfg
+
+# If serving over HTTP (replace IP):
+inst.ks=http://192.168.1.100:8080/ks.cfg
+```
+
+Press **Ctrl+X** to boot. The install runs unattended — partitions, subvolumes, user `alexandrubg`, system update, ansible-core + git + SSH pre-installed. The system reboots when done.
+
+#### Step 4: First login
+
+Log in as `alexandrubg` (locally or via SSH) and **set your password**:
+
+```bash
+passwd
+```
+
+A banner message will remind you of the next steps.
+
+---
+
+### Option B: Manual install (Anaconda)
+
+If you prefer to control the install yourself:
+
+#### 1.1 Download and boot
 
 Download **Fedora 44 KDE Spin** ISO from [Fedora Spins](https://fedoraproject.org/spins/kde/) and flash it to a USB drive:
 
 ```bash
-# From any Linux machine
 sudo dd if=Fedora-KDE-Live-x86_64-44-*.iso of=/dev/sdX bs=4M status=progress
 ```
 
 Boot the ASUS G14 from the USB (press **Escape** at boot to reach the BIOS boot menu).
 
-### 1.2 Partition the disk
+#### 1.2 Partition the disk
 
 In the Anaconda installer, click the **three-dot menu (⋮)** → **Launch Storage Editor**.
 
@@ -44,7 +106,7 @@ Create two partitions:
 
 > **Do NOT create a separate /boot partition.** The kernel must stay inside Btrfs for complete snapshot rollback.
 
-### 1.3 Create Btrfs subvolumes
+#### 1.3 Create Btrfs subvolumes
 
 Inside the BTRFS volume, click the **three-dot menu (⋮)** on `top-level (btrfs subvolume)` → **Create subvolume** for each:
 
@@ -62,13 +124,14 @@ Inside the BTRFS volume, click the **three-dot menu (⋮)** on `top-level (btrfs
 
 Click **Return to Installation** → verify the green checkmark → **Continue** → **Install**.
 
-### 1.4 First boot
+#### 1.4 First boot
 
 After installation completes, reboot, create your user account, and log in.
 
 Open **Konsole** and run:
 
 ```bash
+sudo dnf install ansible-core git
 sudo dnf update
 sudo reboot
 ```
