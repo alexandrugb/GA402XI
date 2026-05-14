@@ -2,9 +2,23 @@
 
 This is a complete walkthrough from a blank NVMe to a fully configured system with Btrfs snapshots, GPU auto-switching, and Ollama AI.
 
+### What you do manually vs. what the playbook automates
+
+| Manual (Fedora installer) | Automated (Ansible playbook) |
+|---------------------------|------------------------------|
+| Create EFI + Btrfs partitions | Install Snapper, grub-btrfs, Btrfs Assistant |
+| Create base subvolumes (root, home, opt, cache, log, spool, tmp) | Create Snapper configs + `.snapshots` subvolumes |
+| Install Fedora 44 KDE | Create `sddm` subvolume (KDE login safety) |
+| First boot + `dnf update` | Create `BraveSoftware` subvolume (browser isolation) |
+| | Configure DNF5 auto pre/post snapshots |
+| | Set retention policies, timers, SELinux fixes |
+| | Install NVIDIA, ROCm, Docker, Ollama, GPU switch, Zsh, etc. |
+
+> **Phase 1 is the only manual part** — you create partitions and subvolumes in the installer because Ansible cannot repartition a running system. After that, the playbook handles everything else.
+
 ---
 
-## Phase 1: Install Fedora 44 KDE
+## Phase 1: Install Fedora 44 KDE (manual)
 
 ### 1.1 Download and boot
 
